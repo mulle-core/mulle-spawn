@@ -1,11 +1,11 @@
 # mulle-spawn
 
-#### 🛸 Run a program, keep its output, outlive it if need be
+#### 🛸 Run a program, talk to it, outlive it if need be
 
-The two cross-platform calls for getting a second process, without `fork()`,
-without `system()` and without a shell: one that **runs a program** and hands you
-what it printed under a deadline, and one that **starts a program and keeps it**,
-so you can talk to it and stop it when you are done.
+One cross-platform call for getting a second process, without `fork()`, without
+`system()` and without a shell: it **starts a program and keeps it**, hands you
+its standard streams as descriptors, and tells you how it ended. mulle-spawn
+does not collect the child's output for you -- you read what you asked for.
 
 mulle-spawn exists because `fork()` is the one thing you cannot abstract over a
 Windows and a POSIX build, and because the interesting cases are not "run a
@@ -13,15 +13,17 @@ program" but "run a program that may never come back". `CreateProcess` on
 Windows and `fork`/`execvp` on POSIX are the two implementations; the API above
 them is the same on both, down to which byte reaches you.
 
-The two calls are the same spawn minus the waiting, which is the whole
-difference between them:
+There is one shape -- a handle -- and two directions to use it: read the
+descriptors the way you like (a shell, a filter, a protocol), or ask for
+`MULLE_SPAWN_DISCARD` and let the output go to the null device. `wait`/`close`
+report the fate either way.
 
-| | `mulle_spawn_run` | `mulle_spawn_open` |
-|---|---|---|
-| comes back | when the child is done, or its deadline passed | as soon as the child runs |
-| `stdout` | captured into a buffer for you | a descriptor, for you to read |
-| what you hold | a fate: exit code, output | a handle: descriptors and a pid |
-| ends with | nothing to clean up but the buffer | `terminate`/`close`, which reap |
+| | `mulle_spawn_open` |
+|---|---|
+| comes back | as soon as the child runs |
+| `stdout` | a descriptor, for you to read (or discard) |
+| what you hold | a handle: descriptors and a pid |
+| ends with | `terminate`/`close`, which reap |
 
 It is not a shell. There is no globbing, no redirection and no `PATH` search
 beyond what the platform does for you: `argv` is passed through as the words you
@@ -40,28 +42,48 @@ gave, which is all a program needs and all it should assume.
 ```c
 #include <mulle-spawn/mulle-spawn.h>
 
+struct mulle_spawn_handle   h;
 struct mulle_spawn_result   r;
+char                        buf[ 256];
 char                        *argv[ 3];
-int                         rval;
+ssize_t                     n;
 
 argv[ 0] = "/usr/bin/uname";
 argv[ 1] = "-s";
 argv[ 2] = NULL;
 
-mulle_spawn_result_init( &r, NULL);          // NULL is the default allocator
-rval = mulle_spawn_run( argv, 5.0, &r);
-
-if( rval == 0)
+// a stdout pipe for me to read; stdin and stderr stay the parent's
+if( mulle_spawn_open( &h, argv, MULLE_SPAWN_INHERIT, MULLE_SPAWN_PIPE,
+                      MULLE_SPAWN_INHERIT) == -1)
 {
-   // a child was created, its fate is in r
-   printf( "status %d, exit %d, said <%.*s>\n",
-           r.status, r.exit_code, (int) r.length, r.output ? r.output : "");
+   // nothing ran at all: no such program, or no process to be had
+   // errno says why (POSIX)
+   return;
 }
-// -1 means nothing ran at all: no such program, or no process to be had
-// r.status is mulle_spawn_failed then
 
-mulle_spawn_result_done( &r);                // releases r.output
+// the output is yours to read: this is the "capture" the caller does itself
+n = read( h.out, buf, sizeof( buf) - 1);
+if( n < 0)
+   n = 0;
+buf[ n] = 0;
+close( h.out);
+h.out = -1;                                  // so close does not close it twice
+
+// wait enforces no deadline on its own; pass one if the child may hang
+if( mulle_spawn_wait( &h, 5.0, &r) != 1)
+{
+   mulle_spawn_terminate( &h);               // it did not stop, end it
+   mulle_spawn_wait( &h, 5.0, &r);
+}
+
+printf( "status %d, exit %d, said <%s>\n", r.status, r.exit_code, buf);
+
+mulle_spawn_close( &h, NULL);                // reaps; leaves nothing behind
 ```
+
+Reading to EOF before waiting is what keeps a chatty child from blocking on a
+full pipe; whether you loop, buffer, or stream is your decision, not the
+library's.
 
 ### Run yourself again
 
@@ -79,24 +101,28 @@ if( mulle_spawn_get_executable_path( self, sizeof( self)) > 0)
    argv[ 1] = "--child";
    argv[ 2] = NULL;
 
-   mulle_spawn_result_init( &r, NULL);
-   mulle_spawn_run( argv, MULLE_SPAWN_NO_TIMEOUT, &r);
-   mulle_spawn_result_done( &r);
+   mulle_spawn_open( &h, argv, MULLE_SPAWN_INHERIT, MULLE_SPAWN_DISCARD,
+                     MULLE_SPAWN_INHERIT);
+   mulle_spawn_wait( &h, MULLE_SPAWN_NO_TIMEOUT, &r);
+   mulle_spawn_close( &h, NULL);
 }
 ```
 
 ### A child that may not come back
 
 ```c
-// one second, or not at all: TerminateProcess on Windows, SIGKILL on POSIX
-mulle_spawn_result_init( &r, NULL);
-mulle_spawn_run( argv, 1.0, &r);
+// one second, or not at all -- but the deadline is the caller's to enforce:
+// wait for it, and if the child is still there, end it.
+mulle_spawn_open( &h, argv, MULLE_SPAWN_INHERIT, MULLE_SPAWN_PIPE,
+                  MULLE_SPAWN_INHERIT);
 
-if( r.status == mulle_spawn_terminated)
+if( mulle_spawn_wait( &h, 1.0, &r) == 0)
 {
-   // it was killed. Whatever it printed before that is still in r.output, and
-   // that is usually the answer you were waiting for.
+   mulle_spawn_terminate( &h);                // TerminateProcess / SIGTERM
+   mulle_spawn_wait( &h, 5.0, &r);
 }
+// whatever it printed before that is still in the pipe for you to read, and
+// that is usually the answer you were waiting for.
 ```
 
 ### Start a program and keep talking to it
@@ -129,8 +155,8 @@ which way round the names read: `in` is what the child *reads*, `out` is what
 it *writes*, which is the child's point of view.
 
 A handle deliberately does not capture. There is one reader for a pipe and here
-you are it, so `wait` and `close` report the child's fate and leave `output`
-NULL -- the stream was yours.
+you are it; `wait` and `close` report the child's fate and nothing else -- the
+stream was yours.
 
 `open` returns 0 only once the program is actually running, so you never have to
 tell "cannot start it" from "it started and died at once" by reading a pipe that
@@ -296,18 +322,18 @@ why `mulle_spawn_open( h, argv, in_mode, out_mode, err_mode)` is
 exactly this call with a zeroed struct and those three modes.
 
 Output and termination are independent on purpose. A child that printed
-something and *then* hung leaves that output in `output` with
+something and *then* hung leaves that output in the pipe for you to read, and
 `mulle_spawn_terminated` in `status`; a caller that asked a question usually
-wants the output, a caller measuring liveness usually wants the status.
+wants the bytes, a caller measuring liveness usually wants the status.
 
 
 ## What you get, and what you do not
 
 | | |
 |---|---|
-| `stdout` | **replaced by a pipe and captured**. It is bytes, NUL terminated for convenience, with `length` as the truth. |
-| `stdin`, `stderr` | **inherited unchanged**. `stderr` is left alone deliberately: that is where the child's complaints belong, and where your own diagnostics must survive it. |
-| deadline | unconditional. There is no cooperative shutdown, because the cases worth covering are the ones that cannot cooperate. |
+| `stdout` | **yours to read**, through a descriptor you asked for (`MULLE_SPAWN_PIPE`), or sent to the null device (`MULLE_SPAWN_DISCARD`). The bytes are exactly what the child wrote -- mulle-spawn does not buffer or reinterpret them. |
+| `stdin`, `stderr` | **inherited unchanged** by default. `stderr` is left alone deliberately: that is where the child's complaints belong, and where your own diagnostics must survive it. |
+| deadline | **the caller's to enforce.** `wait` waits up to a timeout; if the child is still there, `terminate` and `wait` again. There is no cooperative shutdown, because the cases worth covering are the ones that cannot cooperate. |
 | `argv` | passed through as written. On Windows it is quoted for `CreateProcessW`, so paths with spaces work. |
 
 Two platform differences are reconciled rather than exposed:
@@ -315,14 +341,13 @@ Two platform differences are reconciled rather than exposed:
 * **The exit of a program that cannot be run.** POSIX reports it as the child
   exiting 127, the convention a shell uses, and says so on `stderr`. Windows
   has no such exit code to give, so the same situation arrives as
-  `mulle_spawn_run` returning -1 with `mulle_spawn_failed`. Check the return
-  value, not the exit code, if you care.
+  `mulle_spawn_open` returning -1. Check the return value, not the exit code,
+  if you care.
 * **Newlines.** A Windows CRT writes `\r\n` for every `\n` the program wrote,
-  and that is what arrives down the pipe. mulle-spawn removes the `\r` of a
-  `\r\n` pair -- the exact inverse of that translation and nothing else -- so a
-  child that printed `a\nb\n` reads as `a\nb\n` on every platform. A lone `\r`
-  is left alone, and a program that deliberately wrote `\r\n` gets `\r\n` back
-  rather than `\r\r\n`.
+  and that is what arrives down the pipe. mulle-spawn passes those bytes through
+  untouched: a caller that needs `\n` on both platforms (a text reader) makes its
+  own child use binary mode, as a portable protocol would. A lone `\r` stays a
+  lone `\r`, and a deliberate `\r\n` stays `\r\n`.
 
 `signal_number` is POSIX by definition and stays 0 wherever there are no
 signals. On Windows a crashing child is a non-zero `exit_code`, which is what
