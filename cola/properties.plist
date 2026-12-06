@@ -1,7 +1,7 @@
 {
    project =
    {
-      description="🛸 Run a program, keep its output, outlive it if need be";
+      description="🛸 Run a program, talk to it, outlive it if need be";
       domain="github";
       language="c";
       dialect="c";
@@ -13,14 +13,6 @@
    };
    dependencies =
    (
-      {
-         description="🔀 Cross-platform C compiler glue (and some cpp conveniences)";
-         domain="github";
-         name="mulle-c11";
-         repo="mulle-c11";
-         url="https://github.com/mulle-c/mulle-c11";
-         user="mulle-c";
-      },
       {
          description="🔄 Flexible C memory allocation scheme";
          domain="github";
