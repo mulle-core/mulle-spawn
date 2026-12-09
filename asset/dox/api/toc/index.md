@@ -1,17 +1,14 @@
 # mulle-spawn Library Documentation for AI
-<!-- Keywords: spawn, subprocess, process, capture, timeout, pipe, cross-platform -->
+<!-- Keywords: spawn, subprocess, process, timeout, pipe, terminal, pty, conpty, cross-platform -->
 ## 1. Introduction & Purpose
 
 `mulle-spawn` is a small, cross-platform C library for getting a second process
-without `fork()`, `system()` or a shell. It provides two shapes of the same
-spawn:
+without `fork()`, `system()` or a shell. It provides one shape of the spawn:
 
-- `mulle_spawn_run` **runs a program and waits**, capturing its `stdout` into a
-  buffer under a wall-clock deadline. It returns the child's fate: exit code,
-  signal, output.
 - `mulle_spawn_open` **starts a program and keeps it**, returning a handle whose
   fields are descriptors for the child's standard streams and its pid. The child
-  stays alive until the caller terminates and closes it.
+  stays alive until the caller terminates and closes it. `wait` and `close`
+  report its fate -- status, exit code, signal -- under a wall-clock deadline.
 
 The problem it solves is that `fork()` cannot be abstracted over POSIX and
 Windows, and that the interesting failure mode of a child is not a wrong answer
@@ -24,30 +21,32 @@ It is a component of the `mulle-core` umbrella library; include it as
 
 ## 2. Key Concepts & Design Philosophy
 
-- **Two calls, one spawn.** `run` is the spawn plus waiting and capturing;
-  `open` is the spawn without it. The difference is the whole shape of the API.
+- **`open` is the primitive.** It starts the child and hands back the ends of
+  its streams as descriptors; there is no separate "run it and hand me the
+  output" call, because a buffer that mirrors a child's stream grows without
+  bound.
 - **Deadline is unconditional.** There is no cooperative shutdown: when the
   timeout elapses the child is killed (`TerminateProcess` on Windows, `SIGKILL`
-  on POSIX). Output and termination are independent -- a killed child's earlier
-  output is still returned.
+  on POSIX) and the verdict is `mulle_spawn_terminated`.
 - **A handle deliberately does not capture.** A pipe has one reader and the
-  caller is it. `wait` and `close` report the fate and leave `result.output`
-  NULL.
+  caller is it. `wait` and `close` report the fate and nothing else;
+  `struct mulle_spawn_result` holds no output and nothing to free.
 - **Modes describe stream plumbing.** `MULLE_SPAWN_INHERIT`, `MULLE_SPAWN_PIPE`,
   `MULLE_SPAWN_DISCARD` and `MULLE_SPAWN_DESCRIPTOR` say what becomes of the
   child's stdin/stdout/stderr. Note the child's point of view: `in` is what the
   child reads, `out` is what it writes.
 - **`options` grows.** `struct mulle_spawn_options` carries environment,
-  working directory, per-stream descriptors and the Windows process group. A
-  zeroed struct *is* the default, so `mulle_spawn_open` is exactly
-  `mulle_spawn_open_with_options` with a zeroed struct.
+  working directory, per-stream descriptors, the Windows process group and the
+  terminal-related flags (`new_session`, `conpty`). A zeroed struct *is* the
+  default, so `mulle_spawn_open` is exactly `mulle_spawn_open_with_options`
+  with a zeroed struct.
 - **`argv` is passed through as written.** No globbing, no redirection, no
   `PATH` search beyond `execvp`/`CreateProcessW` semantics. On Windows it is
   quoted for `CreateProcessW`, so paths with spaces work.
 - **Platform differences are reconciled, not exposed.** A program that cannot
-  be executed arrives as `mulle_spawn_run` returning -1 with
-  `mulle_spawn_failed`; Windows `\r\n` is reduced to `\n` in captured output.
-  `signal_number` is POSIX by definition and stays 0 where there are no signals.
+  be executed arrives as `open` returning -1, with `errno` as the reason on
+  POSIX. `signal_number` is POSIX by definition and stays 0 where there are no
+  signals.
 
 ## 3. Core API & Data Structures
 
@@ -70,26 +69,21 @@ enum mulle_spawn_status
 
 #### `struct mulle_spawn_result`
 
-- **Purpose:** the fate of a child: captured output and how it ended.
+- **Purpose:** the fate of a child: how it ended, and nothing else. It is filled
+  in by `wait` and `close`, is pure output, and holds nothing that has to be
+  freed.
 - **Key Fields:**
-  - `char *output` -- captured bytes, allocated with `allocator`, owned by the
-    struct. NUL terminated for convenience; `length` is the truth.
-  - `size_t length` -- number of captured bytes.
   - `int status` -- one of `enum mulle_spawn_status`.
   - `int exit_code` -- valid when `status == mulle_spawn_exited`.
   - `int signal_number` -- POSIX signal; 0 where there are no signals.
-  - `struct mulle_allocator *allocator` -- the allocator `output` was made with.
 - **Lifecycle Functions:**
-  - `void mulle_spawn_result_init( struct mulle_spawn_result *p, struct mulle_allocator *allocator);`
-    -- initializes; `allocator` may be NULL for the default.
-  - `void mulle_spawn_result_done( struct mulle_spawn_result *p);`
-    -- releases `output` and resets the struct, keeping the allocator.
-- **Note:** an empty capture is `output == NULL, length == 0`.
+  - `void mulle_spawn_result_init( struct mulle_spawn_result *p);`
+    -- resets the struct to `mulle_spawn_unknown`; safe on NULL.
 
 #### Version Functions
 
 ```c
-#define MULLE__SPAWN_VERSION  ((1UL << 20) | (0 << 8) | 0)
+#define MULLE__SPAWN_VERSION  ((2UL << 20) | (0 << 8) | 0)
 
 static inline unsigned int   mulle_spawn_get_version_major( void);
 static inline unsigned int   mulle_spawn_get_version_minor( void);
@@ -97,23 +91,10 @@ static inline unsigned int   mulle_spawn_get_version_patch( void);
 uint32_t                     mulle_spawn_get_version( void);
 ```
 
-#### `mulle_spawn_run` -- bounded capture
+#### `MULLE_SPAWN_NO_TIMEOUT`
 
 ```c
-int   mulle_spawn_run( char * const *argv,
-                       mulle_relativetime_t timeout,
-                       struct mulle_spawn_result *p);
-```
-
-Runs `argv[0]` (resolved with `execvp` semantics, so `PATH` is honored),
-replacing its `stdout` with a pipe and capturing it. `stdin` and `stderr` are
-inherited unchanged. The child runs to completion or until `timeout` seconds
-elapse; a negative `timeout` means no deadline (`MULLE_SPAWN_NO_TIMEOUT`).
-Returns 0 if a child was created (fate in `p`), -1 if not (then `p->status` is
-`mulle_spawn_failed` and `p->output` is NULL).
-
-```c
-/* run forever */
+/* wait forever */
 #define MULLE_SPAWN_NO_TIMEOUT   (-1.0)
 ```
 
@@ -157,10 +138,26 @@ name it was called by.
   - `int new_process_group` -- Windows: give the child its own console process
     group (`CREATE_NEW_PROCESS_GROUP`). Required for `mulle_spawn_interrupt` on
     Windows. Opt-in because the child then stops handling Ctrl+C itself.
+  - `int new_session` -- POSIX: make the child a session leader and, when its
+    stdin is a `MULLE_SPAWN_DESCRIPTOR`, give it that descriptor as its
+    controlling terminal (`setsid()` plus `TIOCSCTTY`). Opt-in, because a
+    session leader with a new controlling terminal is a different process and
+    only a caller that handed in a tty wants to be one. Accepted and ignored on
+    Windows, which has no controlling terminal in this sense.
+  - `int conpty; int conpty_columns; int conpty_rows;` -- Windows: start the
+    child on a pseudoconsole (ConPTY) and hand back the terminal's master side,
+    which `open` cannot otherwise do. When set, the stdin and stdout modes are
+    ignored: the child is attached to the pseudoconsole, `h->in` writes to the
+    terminal, `h->out` reads from it, and `h->err` is -1 (stderr goes to the
+    terminal with stdout). The size is `conpty_columns` by `conpty_rows`,
+    defaulting to 80x24 when either is not positive. Resolved from `kernel32` at
+    launch, because ConPTY is Windows 10 1809 and later; where it is unavailable
+    -- including POSIX, which has the real pty already -- the launch is refused
+    with `errno` as `ENOTSUP`.
   - `int in_mode; int out_mode; int err_mode;` -- the stream modes.
 - **Lifecycle:**
   - `void mulle_spawn_options_init( struct mulle_spawn_options *p);`
-    -- sets `env`/`directory` NULL, descriptors -1, all modes
+    -- sets `env`/`directory` NULL, descriptors -1, the flags 0 and all modes
     `MULLE_SPAWN_INHERIT`.
 
 #### `struct mulle_spawn_handle`
@@ -172,7 +169,7 @@ name it was called by.
     closed twice.
   - `unsigned long pid` -- the OS process id; 0 once reaped.
   - `int opened` -- nonzero if a child was opened.
-  - `void *platform[4]` -- opaque backend state; do not touch.
+  - `void *platform[8]` -- opaque backend state; do not touch.
 - **Lifecycle:**
   - `void mulle_spawn_handle_init( struct mulle_spawn_handle *h);`
     -- makes a handle that was never opened; `close` is safe on it.
@@ -229,44 +226,29 @@ int   mulle_spawn_detach( struct mulle_spawn_handle *h);
   not terminate and does not wait. Read `h->pid` *before* detaching; the handle
   is reset exactly as `close` leaves it.
 
-#### Internal
-
-```c
-int   _mulle_spawn_append( struct mulle_spawn_result *p,
-                           size_t *capacity,
-                           char *bytes,
-                           size_t length);
-```
-
-Appends to the capture, growing as needed. Shared by the platform backends;
-not for caller use.
-
 ## 4. Performance Characteristics
 
-- `run` is blocking: it reads the child's `stdout` to EOF and enforces the
-  deadline. Cost is dominated by the child, not by the API.
-- Captured output grows geometrically via `_mulle_spawn_append`; amortized
-  O(1) per byte appended.
-- The library is **not thread-safe** as such. A `result` or `handle` belongs to
-  one caller; there is no internal locking. Separate handles are independent.
+- The library never buffers a child's output: whether a stream is read, kept or
+  thrown away is the caller's, so cost is dominated by the child, not by the API.
+- The library is **not thread-safe** as such. A `handle` belongs to one caller;
+  there is no internal locking. Separate handles are independent.
 - `open` returns only once the program is running, so no polling is needed to
   distinguish "cannot start" from "started and died".
 - `wait` with a `timeout` may poll internally; with `MULLE_SPAWN_NO_TIMEOUT` it
   blocks until the child stops.
-- `terminate`, `suspend` and `resume` do not wait, so they are effectively O(1).
+- `terminate`, `interrupt`, `suspend` and `resume` do not wait, so they are
+  effectively O(1).
 
 ## 5. AI Usage Recommendations & Patterns
 
 - **Always use the lifecycle functions.** `mulle_spawn_result_init` before a
-  run, `mulle_spawn_result_done` after; `mulle_spawn_close` on every opened
-  handle. `close` is safe on a handle initialized but never opened.
-- **Check the return value, not the exit code, for "could it run".** A child
-  that cannot be executed is `run == -1` with `mulle_spawn_failed` (Windows has
-  no exit code for it).
-- **Do not free `result.output` yourself** -- hand the result to
-  `mulle_spawn_result_done`.
-- **A handle does not capture.** Do not expect `output` from `wait` or `close`
-  on an opened handle; read the descriptors yourself.
+  `wait`/`close` that fills one; `mulle_spawn_close` on every opened handle.
+  `close` is safe on a handle initialized but never opened.
+- **Check the return value, not the exit code, for "could it run".** A program
+  that cannot be executed is `open == -1`, with `errno` as the reason on POSIX
+  (Windows has no exit code for it).
+- **A handle does not capture.** Read `h->out` (and `h->err`) yourself if you
+  want the child's output; `wait` and `close` report only the fate.
 - **Set a descriptor field to -1 if you close it yourself**, or `close` will
   close a reused descriptor number.
 - **Wait before closing** when a child must flush what it printed: `close`
@@ -276,40 +258,54 @@ not for caller use.
 - **Read `h->pid` before `detach`** -- detach empties the handle.
 - **On Windows, `interrupt` needs `options.new_process_group`**, otherwise it
   returns -1 with `ENOTSUP` rather than signalling your own console group.
+- **For a pty shell on POSIX, pass the pty slave as stdin** (`MULLE_SPAWN_DESCRIPTOR`)
+  **and set `options.new_session`** so the child makes it its controlling
+  terminal; that is what job control and `SIGWINCH` need. The step between fork
+  and exec is done for you.
+- **On Windows, set `options.conpty` for a console program** (`cmd.exe`, a full
+  screen program) that must believe it has a terminal. The terminal's master
+  comes back on `h->in`/`h->out`, and a system without ConPTY refuses the launch
+  with `ENOTSUP` rather than failing silently.
 - **Treat `argv` as literal words**: no shell, no globbing, no redirection.
 
 ## 6. Integration Examples
 
-### Example 1: Run a program and read what it said
+### Example 1: Start a program and read what it said
 
 ```c
 #include <mulle-spawn/mulle-spawn.h>
 #include <stdio.h>
+#include <unistd.h>
 
+struct mulle_spawn_handle   h;
 struct mulle_spawn_result   r;
+char                        buf[ 256];
 char                        *argv[ 3];
-int                         rval;
+int                         n;
 
 argv[ 0] = "/usr/bin/uname";
 argv[ 1] = "-s";
 argv[ 2] = NULL;
 
-mulle_spawn_result_init( &r, NULL);
-rval = mulle_spawn_run( argv, 5.0, &r);
-
-if( rval == 0)
+if( mulle_spawn_open( &h, argv, MULLE_SPAWN_INHERIT, MULLE_SPAWN_PIPE,
+                      MULLE_SPAWN_INHERIT) == 0)
 {
-   printf( "status %d, exit %d, said <%.*s>\n",
-           r.status, r.exit_code, (int) r.length,
-           r.output ? r.output : "");
-}
+   n = (int) read( h.out, buf, sizeof( buf) - 1);
+   if( n < 0)
+      n = 0;
+   buf[ n] = 0;
 
-mulle_spawn_result_done( &r);
+   mulle_spawn_result_init( &r);
+   mulle_spawn_close( &h, &r);
+
+   printf( "status %d, exit %d, said <%s>\n", r.status, r.exit_code, buf);
+}
 ```
 
 ### Example 2: A child that may not come back
 
 ```c
+struct mulle_spawn_handle   h;
 struct mulle_spawn_result   r;
 char                        *argv[ 3];
 
@@ -317,15 +313,23 @@ argv[ 0] = "/usr/bin/sleep";
 argv[ 1] = "30";
 argv[ 2] = NULL;
 
-mulle_spawn_result_init( &r, NULL);
-mulle_spawn_run( argv, 1.0, &r);
+mulle_spawn_result_init( &r);
 
-if( r.status == mulle_spawn_terminated)
+if( mulle_spawn_open( &h, argv, MULLE_SPAWN_INHERIT, MULLE_SPAWN_INHERIT,
+                      MULLE_SPAWN_INHERIT) == 0)
 {
-   /* it was killed; whatever it printed before is still in r.output */
+   if( mulle_spawn_wait( &h, 1.0, NULL) == 0)
+   {
+      /* still running after a second: close kills it unconditionally */
+      mulle_spawn_close( &h, &r);
+      if( r.status == mulle_spawn_terminated)
+      {
+         /* it outlived its deadline and was killed */
+      }
+   }
+   else
+      mulle_spawn_close( &h, &r);
 }
-
-mulle_spawn_result_done( &r);
 ```
 
 ### Example 3: Start a program and keep talking to it
@@ -398,8 +402,63 @@ if( mulle_spawn_open( &h, argv, MULLE_SPAWN_INHERIT, MULLE_SPAWN_DISCARD,
 }
 ```
 
+### Example 6: A pty shell on POSIX
+
+```c
+struct mulle_spawn_options   options;
+struct mulle_spawn_handle    h;
+char                         *argv[ 3];
+int                          pty_master;
+int                          pty_slave;
+
+/* openpty( &pty_master, &pty_slave, NULL, NULL, NULL); -- libutil */
+
+argv[ 0] = "/bin/sh";
+argv[ 1] = NULL;
+argv[ 2] = NULL;
+
+mulle_spawn_options_init( &options);
+options.in_descriptor  = pty_slave;      /* MULLE_SPAWN_DESCRIPTOR below */
+options.out_descriptor = pty_slave;
+options.err_descriptor = pty_slave;
+options.in_mode        = MULLE_SPAWN_DESCRIPTOR;
+options.out_mode       = MULLE_SPAWN_DESCRIPTOR;
+options.err_mode       = MULLE_SPAWN_DESCRIPTOR;
+options.new_session    = 1;              /* the pty becomes the controlling terminal */
+
+if( mulle_spawn_open_with_options( &h, argv, &options) == 0)
+{
+   write( pty_master, "echo hi\n", 8);
+   /* read( pty_master, ...) for the shell's reply */
+   mulle_spawn_close( &h, NULL);
+}
+```
+
+### Example 7: A console program on Windows
+
+```c
+struct mulle_spawn_options   options;
+struct mulle_spawn_handle    h;
+char                         *argv[ 3];
+
+argv[ 0] = "cmd.exe";
+argv[ 1] = NULL;
+argv[ 2] = NULL;
+
+mulle_spawn_options_init( &options);
+options.conpty         = 1;
+options.conpty_columns = 120;
+options.conpty_rows    = 40;
+
+if( mulle_spawn_open_with_options( &h, argv, &options) == 0)
+{
+   write( h.in, "dir\r\n", 5);   /* h.in writes to the terminal */
+   /* read( h.out, ...) reads the terminal; h.err is -1 */
+   mulle_spawn_close( &h, NULL);
+}
+```
+
 ## 7. Dependencies
 
-- `mulle-c11`
-- `mulle-allocator` (supplies `struct mulle_allocator` used by `mulle_spawn_result`)
+- `mulle-allocator` (used by the platform backends)
 - `mulle-time` (supplies `mulle_relativetime_t` used by timeouts)
