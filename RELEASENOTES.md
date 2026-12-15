@@ -1,6 +1,7 @@
 # 2.0.0
 
 
+
 * **BREAKING** ``mulle_spawn_run`` is gone: ``mulle_spawn_open`` is now the only spawn, and reading a child's output is the caller's job
 * **BREAKING** `struct `mulle_spawn_result`` no longer captures output and holds nothing to free; `wait` and `close` report only the child's fate, and ``mulle_spawn_result_init`` drops its allocator argument
 * document terminal support: POSIX ``options.new_session`` gives the child a controlling terminal, Windows `options.conpty` runs it on a pseudoconsole with a configurable size
